@@ -1,0 +1,99 @@
+---
+- name: Configure kernel parameters
+  hosts: all
+  become: true
+
+  vars:
+    secureblue_url: "https://raw.githubusercontent.com/secureblue/secureblue/refs/heads/live/files/system/usr/lib"
+
+    config_files:
+      - url: "{{ secureblue_url }}/sysctl.d/55-hardening.conf"
+        dest: /etc/sysctl.d/00-hardening.conf
+
+      - url: "{{ secureblue_url }}/modprobe.d/secureblue-framebuffer.conf"
+        dest: /etc/modprobe.d/secureblue-framebuffer.conf
+
+      - url: "{{ secureblue_url }}/modprobe.d/secureblue.conf"
+        dest: /etc/modprobe.d/secureblue.conf
+
+    kargs_url: "https://raw.githubusercontent.com/secureblue/secureblue/refs/heads/live/files/system/usr/lib/bootc/kargs.d/10-secureblue.toml"
+
+    bootloader_reboot_ok: false
+
+    excluded_kargs: []
+      # - lockdown
+      # - module.sig_enforce
+      # - rd.emergency
+      # - rd.shell
+
+  tasks:
+    - name: Download kernel arguments configuration
+      ansible.builtin.uri:
+        url: "{{ kargs_url }}"
+        return_content: true
+      register: kargs_file
+      delegate_to: localhost
+      become: false
+      run_once: true
+
+    - name: Parse TOML kernel arguments
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - -c
+          - |
+            import sys
+            import json
+            import tomllib
+
+            config = tomllib.loads(sys.stdin.read())
+            options = []
+
+            for arg in config["kargs"]:
+                name, separator, value = arg.partition("=")
+
+                option = {
+                    "name": name,
+                    "state": "present"
+                }
+
+                if separator:
+                    option["value"] = value
+
+                options.append(option)
+
+            print(json.dumps(options))
+        stdin: "{{ kargs_file.content }}"
+      register: parsed_kargs
+      delegate_to: localhost
+      become: false
+      changed_when: false
+      run_once: true
+
+    - name: Prepare bootloader settings
+      ansible.builtin.set_fact:
+        bootloader_settings:
+          - kernel: ALL
+            options: >-
+              {{
+                parsed_kargs.stdout
+                | from_json
+                | rejectattr('name', 'in', excluded_kargs)
+                | list
+              }}
+
+    - name: Download hardening configurations
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        dest: "{{ item.dest }}"
+        owner: root
+        group: root
+        mode: "0644"
+        backup: true
+      loop: "{{ config_files }}"
+      loop_control:
+        label: "{{ item.dest }}"
+
+    - name: Configure kernel boot parameters
+      ansible.builtin.include_role:
+        name: fedora.linux_system_roles.bootloader
